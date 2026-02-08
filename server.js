@@ -3,14 +3,29 @@ const multer = require("multer");
 const pdfParse = require("pdf-parse");
 const fs = require("fs");
 const cors = require("cors");
+const { MongoClient } = require("mongodb");
+require("dotenv").config();
 
 const app = express();
-const PORT = 3000;
-
 app.use(cors());
 app.use(express.json());
 app.use(express.static("client"));
 
+const PORT = 3000;
+
+/* MongoDB */
+const client = new MongoClient(process.env.MONGO_URI);
+let collection;
+
+async function connectDB() {
+  await client.connect();
+  const db = client.db("rag_db");
+  collection = db.collection("documents");
+  console.log("MongoDB Connected");
+}
+connectDB();
+
+/* Multer */
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, "uploads/"),
   filename: (req, file, cb) =>
@@ -19,36 +34,54 @@ const storage = multer.diskStorage({
 
 const upload = multer({ storage });
 
-let documents = [];
+/* Chunk Function */
+function splitText(text, size = 500) {
+  const chunks = [];
+  for (let i = 0; i < text.length; i += size) {
+    chunks.push(text.slice(i, i + size));
+  }
+  return chunks;
+}
 
 /* Upload PDF */
 app.post("/upload", upload.single("pdf"), async (req, res) => {
   try {
-    const dataBuffer = fs.readFileSync(req.file.path);
-    const pdfData = await pdfParse(dataBuffer);
+    const buffer = fs.readFileSync(req.file.path);
+    const pdfData = await pdfParse(buffer);
 
-    documents.push({
+    const chunks = splitText(pdfData.text);
+
+    const docs = chunks.map(chunk => ({
+      text: chunk,
       fileName: req.file.originalname,
-      text: pdfData.text
-    });
+      createdAt: new Date()
+    }));
 
-    res.json({ message: "PDF Uploaded Successfully" });
+    await collection.insertMany(docs);
+
+    res.json({ message: "PDF processed and stored!" });
+
   } catch (err) {
-    res.status(500).json({ error: "Error processing PDF" });
+    console.error(err);
+    res.status(500).json({ error: "Upload failed" });
   }
 });
 
-/* Search */
-app.get("/search", (req, res) => {
-  const query = req.query.q || "";
+/* Search for Chat */
+app.get("/chat", async (req, res) => {
+  const question = req.query.q;
 
-  const results = documents.filter(doc =>
-    doc.text.toLowerCase().includes(query.toLowerCase())
-  );
+  const results = await collection.find({
+    text: { $regex: question, $options: "i" }
+  }).limit(3).toArray();
 
-  res.json(results);
+  let context = results.map(r => r.text).join("\n");
+
+  res.json({
+    answer: context || "No relevant data found in documents."
+  });
 });
 
 app.listen(PORT, () =>
-  console.log(`Server running at http://localhost:${PORT}`)
+  console.log(`Server running on http://localhost:${PORT}`)
 );
